@@ -5,6 +5,19 @@ export interface FilterState {
   lowpass: { enabled: boolean; frequency: number };
 }
 
+export interface ImportedTrack {
+  id: string;
+  name: string;
+  file: File;
+  url: string;
+  buffer: AudioBuffer;
+  volume: number;
+  muted: boolean;
+  trimStart: number; // seconds
+  trimEnd: number;   // seconds
+  color: string;
+}
+
 const REVERB_CONFIGS: Record<ReverbPreset, { decay: number; size: number; wet: number } | null> = {
   none: null,
   cathedral: { decay: 4.0, size: 1.0, wet: 0.6 },
@@ -252,6 +265,41 @@ export class AudioEngine {
     g.connect(this.inputNode);
     source.start();
     return source;
+  }
+
+  playTrimmedBuffer(
+    buffer: AudioBuffer,
+    trimStart: number,
+    trimEnd: number,
+    gainValue: number = 0.5
+  ): AudioBufferSourceNode {
+    this.resume();
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+    const g = this.ctx.createGain();
+    g.gain.value = gainValue;
+    source.connect(g);
+    g.connect(this.inputNode);
+    const duration = trimEnd - trimStart;
+    source.start(0, trimStart, duration);
+    return source;
+  }
+
+  getTrimmedBuffer(buffer: AudioBuffer, trimStart: number, trimEnd: number): AudioBuffer {
+    const sampleRate = buffer.sampleRate;
+    const startSample = Math.floor(trimStart * sampleRate);
+    const endSample = Math.floor(trimEnd * sampleRate);
+    const length = endSample - startSample;
+    if (length <= 0) return this.ctx.createBuffer(buffer.numberOfChannels, 1, sampleRate);
+    const trimmed = this.ctx.createBuffer(buffer.numberOfChannels, length, sampleRate);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const src = buffer.getChannelData(ch);
+      const dst = trimmed.getChannelData(ch);
+      for (let i = 0; i < length; i++) {
+        dst[i] = src[startSample + i] || 0;
+      }
+    }
+    return trimmed;
   }
 
   async exportToWav(durationSeconds: number, renderFn: (offlineCtx: OfflineAudioContext) => void): Promise<Blob> {

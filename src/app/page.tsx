@@ -7,8 +7,10 @@ import Sequencer, { TrackPattern } from "@/components/Sequencer";
 import Filters from "@/components/Filters";
 import ReverbPanel from "@/components/ReverbPanel";
 import Visualizer from "@/components/Visualizer";
-import ImportExport from "@/components/ImportExport";
-import { AudioEngine, ReverbPreset } from "@/lib/audio-engine";
+import ExportPanel from "@/components/ImportExport";
+import AudioTracksPanel from "@/components/AudioTracksPanel";
+import { TRACK_COLORS } from "@/components/AudioTracksPanel";
+import { AudioEngine, ReverbPreset, ImportedTrack } from "@/lib/audio-engine";
 
 const STEPS = 16;
 
@@ -83,8 +85,8 @@ function createDefaultTracks(): TrackPattern[] {
 export default function Home() {
   const engineRef = useRef<AudioEngine | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const importedBufferRef = useRef<AudioBuffer | null>(null);
-  const importedSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const audioSourcesRef = useRef<Map<string, AudioBufferSourceNode>>(new Map());
+  const nextTrackIdRef = useRef(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [tempo, setTempo] = useState(120);
@@ -98,7 +100,7 @@ export default function Home() {
   const [lowpassEnabled, setLowpassEnabled] = useState(false);
 
   const [reverbPreset, setReverbPreset] = useState<ReverbPreset>("none");
-  const [importedFileName, setImportedFileName] = useState<string | null>(null);
+  const [importedTracks, setImportedTracks] = useState<ImportedTrack[]>([]);
   const [isExporting, setIsExporting] = useState(false);
 
   const getEngine = useCallback(() => {
@@ -118,6 +120,27 @@ export default function Home() {
     return engineRef.current.getTimeDomainData();
   }, []);
 
+  // --- Imported audio tracks refs for use in callbacks ---
+  const importedTracksRef = useRef(importedTracks);
+  importedTracksRef.current = importedTracks;
+
+  const startImportedTracks = useCallback(() => {
+    const engine = getEngine();
+    importedTracksRef.current.forEach((t) => {
+      if (t.muted) return;
+      const src = engine.playTrimmedBuffer(t.buffer, t.trimStart, t.trimEnd, t.volume);
+      audioSourcesRef.current.set(t.id, src);
+    });
+  }, [getEngine]);
+
+  const stopImportedTracks = useCallback(() => {
+    audioSourcesRef.current.forEach((src) => {
+      try { src.stop(); } catch { /* already stopped */ }
+    });
+    audioSourcesRef.current.clear();
+  }, []);
+
+  // --- Sequencer step playback ---
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
 
@@ -155,6 +178,7 @@ export default function Home() {
     [getEngine]
   );
 
+  // --- Transport handlers ---
   const handlePlay = useCallback(() => {
     const engine = getEngine();
     engine.resume();
@@ -165,13 +189,14 @@ export default function Home() {
 
     playStep(step);
     setCurrentStep(step);
+    startImportedTracks();
 
     intervalRef.current = setInterval(() => {
       step = (step + 1) % STEPS;
       playStep(step);
       setCurrentStep(step);
     }, msPerStep);
-  }, [getEngine, tempo, playStep]);
+  }, [getEngine, tempo, playStep, startImportedTracks]);
 
   const handleStop = useCallback(() => {
     setIsPlaying(false);
@@ -180,13 +205,13 @@ export default function Home() {
       clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
-  }, []);
+    stopImportedTracks();
+  }, [stopImportedTracks]);
 
   // Restart playback when tempo changes during play
   useEffect(() => {
     if (isPlaying) {
       handleStop();
-      // Small delay to ensure clean restart
       const t = setTimeout(() => handlePlay(), 50);
       return () => clearTimeout(t);
     }
@@ -238,6 +263,7 @@ export default function Home() {
     []
   );
 
+  // --- Filter handlers ---
   const handleHighpassChange = useCallback(
     (freq: number) => {
       setHighpassFreq(freq);
@@ -286,22 +312,30 @@ export default function Home() {
     [getEngine]
   );
 
-  const handleImport = useCallback(
+  // --- Imported audio track handlers ---
+  const handleAddImportedTrack = useCallback(
     async (file: File) => {
       const engine = getEngine();
       try {
         const buffer = await engine.decodeAudioFile(file);
-        importedBufferRef.current = buffer;
-        setImportedFileName(file.name);
+        const url = URL.createObjectURL(file);
+        const id = `audio-${nextTrackIdRef.current++}`;
+        const colorIdx = nextTrackIdRef.current % TRACK_COLORS.length;
 
-        // Stop previous imported source
-        if (importedSourceRef.current) {
-          try { importedSourceRef.current.stop(); } catch {}
-        }
+        const newTrack: ImportedTrack = {
+          id,
+          name: file.name,
+          file,
+          url,
+          buffer,
+          volume: 0.7,
+          muted: false,
+          trimStart: 0,
+          trimEnd: buffer.duration,
+          color: TRACK_COLORS[colorIdx],
+        };
 
-        // Play imported audio
-        const source = engine.playBuffer(buffer, 0.5);
-        importedSourceRef.current = source;
+        setImportedTracks((prev) => [...prev, newTrack]);
       } catch (err) {
         console.error("Failed to decode audio file:", err);
         alert("Could not decode the audio file. Please try a different format.");
@@ -310,19 +344,60 @@ export default function Home() {
     [getEngine]
   );
 
+  const handleImportedVolumeChange = useCallback((id: string, volume: number) => {
+    setImportedTracks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, volume } : t))
+    );
+  }, []);
+
+  const handleImportedMuteToggle = useCallback((id: string) => {
+    setImportedTracks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, muted: !t.muted } : t))
+    );
+  }, []);
+
+  const handleImportedTrimChange = useCallback(
+    (id: string, trimStart: number, trimEnd: number) => {
+      setImportedTracks((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, trimStart, trimEnd } : t))
+      );
+    },
+    []
+  );
+
+  const handleRemoveImportedTrack = useCallback((id: string) => {
+    setImportedTracks((prev) => {
+      const track = prev.find((t) => t.id === id);
+      if (track) URL.revokeObjectURL(track.url);
+      return prev.filter((t) => t.id !== id);
+    });
+    const src = audioSourcesRef.current.get(id);
+    if (src) {
+      try { src.stop(); } catch { /* already stopped */ }
+      audioSourcesRef.current.delete(id);
+    }
+  }, []);
+
+  // --- Export handler ---
   const handleExport = useCallback(async () => {
     setIsExporting(true);
     try {
       const engine = getEngine();
-      const durationSeconds = (60 / tempo) * 4 * 4; // 4 bars
+      const sequencerDuration = (60 / tempo) * 4 * 4; // 4 bars
+
+      const longestAudioDuration = importedTracks.reduce(
+        (max, t) => (t.muted ? max : Math.max(max, t.trimEnd - t.trimStart)),
+        0
+      );
+      const durationSeconds = Math.max(sequencerDuration, longestAudioDuration);
 
       const blob = await engine.exportToWav(durationSeconds, (offlineCtx) => {
         const masterGain = offlineCtx.createGain();
         masterGain.gain.value = masterVolume;
         masterGain.connect(offlineCtx.destination);
 
+        // Render sequencer tracks
         const msPerStep = (60 / tempo) * 1000 / 4;
-
         for (let step = 0; step < STEPS * 4; step++) {
           const stepIdx = step % STEPS;
           const timeOffset = (step * msPerStep) / 1000;
@@ -330,83 +405,83 @@ export default function Home() {
           tracks.forEach((track, trackIdx) => {
             if (track.muted || !track.steps[stepIdx]) return;
             const vol = track.volume;
-
             const osc = offlineCtx.createOscillator();
             const g = offlineCtx.createGain();
 
             switch (trackIdx) {
-              case 0: { // Kick
+              case 0: {
                 osc.frequency.setValueAtTime(150, timeOffset);
                 osc.frequency.exponentialRampToValueAtTime(0.01, timeOffset + 0.5);
                 g.gain.setValueAtTime(vol, timeOffset);
                 g.gain.exponentialRampToValueAtTime(0.001, timeOffset + 0.5);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.5);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.5);
                 break;
               }
-              case 1: { // Snare
+              case 1: {
                 osc.type = "triangle";
                 osc.frequency.setValueAtTime(200, timeOffset);
                 g.gain.setValueAtTime(vol * 0.5, timeOffset);
                 g.gain.exponentialRampToValueAtTime(0.001, timeOffset + 0.15);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.15);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.15);
                 break;
               }
-              case 2: { // Hi-Hat - use high frequency oscillator as approximation
+              case 2: {
                 osc.type = "square";
                 osc.frequency.setValueAtTime(8000, timeOffset);
                 g.gain.setValueAtTime(vol * 0.1, timeOffset);
                 g.gain.exponentialRampToValueAtTime(0.001, timeOffset + 0.05);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.05);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.05);
                 break;
               }
-              case 3: { // Bass
+              case 3: {
                 osc.type = "sawtooth";
                 osc.frequency.setValueAtTime(BASS_NOTES[stepIdx], timeOffset);
                 g.gain.setValueAtTime(0, timeOffset);
                 g.gain.linearRampToValueAtTime(vol * 0.5, timeOffset + 0.01);
                 g.gain.linearRampToValueAtTime(0, timeOffset + 0.12);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.2);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.2);
                 break;
               }
-              case 4: { // Lead
+              case 4: {
                 osc.type = "square";
                 osc.frequency.setValueAtTime(LEAD_NOTES[stepIdx], timeOffset);
                 g.gain.setValueAtTime(0, timeOffset);
                 g.gain.linearRampToValueAtTime(vol * 0.25, timeOffset + 0.005);
                 g.gain.linearRampToValueAtTime(0, timeOffset + 0.1);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.15);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.15);
                 break;
               }
-              case 5: { // Pad
+              case 5: {
                 osc.type = "sine";
                 osc.frequency.setValueAtTime(PAD_NOTES[stepIdx], timeOffset);
                 g.gain.setValueAtTime(0, timeOffset);
                 g.gain.linearRampToValueAtTime(vol * 0.2, timeOffset + 0.05);
                 g.gain.linearRampToValueAtTime(0, timeOffset + 0.25);
-                osc.connect(g);
-                g.connect(masterGain);
-                osc.start(timeOffset);
-                osc.stop(timeOffset + 0.4);
+                osc.connect(g); g.connect(masterGain);
+                osc.start(timeOffset); osc.stop(timeOffset + 0.4);
                 break;
               }
             }
           });
         }
+
+        // Render imported audio tracks (trimmed)
+        importedTracks.forEach((t) => {
+          if (t.muted) return;
+          const trimmed = engine.getTrimmedBuffer(t.buffer, t.trimStart, t.trimEnd);
+          const source = offlineCtx.createBufferSource();
+          source.buffer = trimmed;
+          const g = offlineCtx.createGain();
+          g.gain.value = t.volume;
+          source.connect(g);
+          g.connect(masterGain);
+          source.start(0);
+        });
       });
 
       const url = URL.createObjectURL(blob);
@@ -421,7 +496,7 @@ export default function Home() {
     } finally {
       setIsExporting(false);
     }
-  }, [getEngine, tempo, masterVolume, tracks]);
+  }, [getEngine, tempo, masterVolume, tracks, importedTracks]);
 
   return (
     <div className="h-screen flex flex-col bg-background overflow-hidden">
@@ -439,15 +514,15 @@ export default function Home() {
       />
 
       <div className="flex flex-1 overflow-hidden">
-        {/* Main area: Sequencer + Visualizer */}
+        {/* Main area: Sequencer + Audio Tracks + Visualizer */}
         <div className="flex-1 flex flex-col overflow-hidden">
-          {/* Sequencer */}
-          <div className="flex-1 overflow-auto bg-background p-4">
+          {/* Sequencer + Audio Tracks */}
+          <div className="flex-1 overflow-auto bg-background p-4 space-y-4">
             <div className="bg-surface rounded-lg border border-border p-4">
               <h3 className="text-sm font-semibold text-foreground mb-3">
                 Step Sequencer
                 <span className="text-xs text-muted ml-2 font-normal">
-                  Click cells to toggle • {STEPS} steps per bar
+                  Click cells to toggle &bull; {STEPS} steps per bar
                 </span>
               </h3>
               <Sequencer
@@ -459,6 +534,17 @@ export default function Home() {
                 onMuteToggle={handleMuteToggle}
               />
             </div>
+
+            {/* Audio Tracks Timeline */}
+            <AudioTracksPanel
+              tracks={importedTracks}
+              isPlaying={isPlaying}
+              onAddTrack={handleAddImportedTrack}
+              onVolumeChange={handleImportedVolumeChange}
+              onMuteToggle={handleImportedMuteToggle}
+              onTrimChange={handleImportedTrimChange}
+              onRemove={handleRemoveImportedTrack}
+            />
           </div>
 
           {/* Visualizer */}
@@ -470,7 +556,7 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Right sidebar: Filters, Reverb, Import/Export */}
+        {/* Right sidebar: Filters, Reverb, Export */}
         <div className="w-72 border-l border-border bg-background p-4 flex flex-col gap-4 overflow-auto">
           <Filters
             highpassFreq={highpassFreq}
@@ -486,10 +572,8 @@ export default function Home() {
             preset={reverbPreset}
             onPresetChange={handleReverbChange}
           />
-          <ImportExport
-            onImport={handleImport}
+          <ExportPanel
             onExport={handleExport}
-            importedFileName={importedFileName}
             isExporting={isExporting}
           />
         </div>

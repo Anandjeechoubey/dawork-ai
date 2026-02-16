@@ -53,7 +53,7 @@ export default function Visualizer({
       } else {
         const data = getTimeDomainData();
         ctx.lineWidth = 2;
-        ctx.strokeStyle = "#8b5cf6";
+        ctx.strokeStyle = "#60a5fa";
         ctx.beginPath();
 
         const sliceWidth = w / data.length;
